@@ -23,7 +23,8 @@ from rag.config import (CHUNK_OVERLAP, CHUNK_WORDS, EMBED_MODEL, MAX_EVIDENCE_WO
                         RAG_MIN_EVIDENCE_WORDS, SIM_FLOOR, TOP_K)
 from rag.index import ResumeIndex, embedder_for
 from rag.ingest import chunk_text, clean, extract_text, split_requirements
-from rag.llm import KEYWORD_MATCH_FRACTION, KeywordCoverageLLM, RetrievalOnlyLLM, load_llm
+from rag.llm import (KEYWORD_MATCH_FRACTION, KeywordCoverageLLM, RetrievalOnlyLLM,
+                     document_terms, keyword_coverage, load_llm)
 from rag.screen import screen_resume
 
 ROOT = Path(__file__).resolve().parent
@@ -159,6 +160,36 @@ def n_evidenced(result) -> int:
     return sum(1 for refs in result.evidence_refs.values() if refs)
 
 
+# What a small model writes when it means "nothing in this list".
+EMPTY_ITEMS = {"", "none", "n/a", "na", "nil", "null"}
+
+
+def tidy_lists(result, reqs):
+    """Drop placeholder items such as "none", and put any requirement the answer left out
+    of both lists under missing, so that none silently disappears."""
+    def real(items):
+        return [x for x in items
+                if str(x).strip().strip(".[]()").lower() not in EMPTY_ITEMS]
+
+    result.matched = real(result.matched)
+    result.missing = real(result.missing)
+    result.missing += [r for r in reqs
+                       if r not in result.matched and r not in result.missing]
+
+
+def split_matched(result, run):
+    """(matched, please verify). A match goes to "please verify" when the requirement's
+    key words are not in the CV. The keyword scorer already applies that test."""
+    if run["variant"] == "Keyword coverage (no LLM)":
+        return list(result.matched), []
+    terms = run["doc_terms"][result.resume_id]
+    found, verify = [], []
+    for item in result.matched:
+        ok = keyword_coverage(str(item), terms)[0] >= KEYWORD_MATCH_FRACTION
+        (found if ok else verify).append(item)
+    return found, verify
+
+
 def ranked_rows(results, hide_names):
     """[(rank, shown name, result)] for results sorted best first. Equal scores share a
     rank (1, 1, 3), and hidden names become Candidate 001, 002 and so on."""
@@ -176,14 +207,16 @@ def spreadsheet_safe(text):
     return f"'{text}" if text.startswith(("=", "+", "-", "@")) else text
 
 
-def ranking_csv(rows):
+def ranking_csv(rows, run):
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(["Rank", "Candidate", "Match score", "Matched",
+    writer.writerow(["Rank", "Candidate", "Match score", "Matched", "Please verify",
                      "Not found, please check"])
     for rank, name, r in rows:
+        matched, verify = split_matched(r, run)
         writer.writerow([rank, spreadsheet_safe(name), r.score,
-                         spreadsheet_safe("; ".join(r.matched)),
+                         spreadsheet_safe("; ".join(matched)),
+                         spreadsheet_safe("; ".join(verify)),
                          spreadsheet_safe("; ".join(r.missing))])
     # utf-8-sig so Excel reads accented names correctly
     return out.getvalue().encode("utf-8-sig")
@@ -273,11 +306,14 @@ def run_screening(pairs, jd, mode, top_k, variant, kind):
                                      full_text=txt, top_k=top_k))
         bar.progress((i + 1) / len(pairs), text=f"Screening {i + 1} of {len(pairs)}")
     bar.empty()
+    for result in results:
+        tidy_lists(result, reqs)
     results.sort(key=lambda r: -r.score)
     st.session_state["run"] = {
         "results": results, "reqs": reqs, "mode": mode, "top_k": top_k,
         "variant": variant, "kind": kind, "floor": SIM_FLOOR.get(index.embedder.kind, 0.0),
         "n_chunks": len(chunks),
+        "doc_terms": {rid: document_terms(txt) for rid, txt in pairs},
         "labels": {rid: sample_labels[rid] for rid, _ in pairs if rid in sample_labels},
     }
 
@@ -290,6 +326,13 @@ def candidate_detail(result, cfg, name, hide_names, technical):
     st.metric("Match score", f"{result.score}/100",
               help="How well this CV matched the job requirements. Please check the CV "
                    "before making a decision.")
+
+    matched, verify = split_matched(result, cfg)
+    if verify:
+        st.warning("**Please verify before relying on this result.** The key words for "
+                   "these requirements were not found in the CV, although they were "
+                   "marked as matched. The score and explanation may be wrong too.\n\n"
+                   + "\n".join(f"- {x}" for x in verify))
 
     if keyword:
         absent = result.rationale.partition("Absent words:")[2].strip().rstrip(".")
@@ -304,7 +347,7 @@ def candidate_detail(result, cfg, name, hide_names, technical):
         st.markdown(f"**Explanation**  \n{result.rationale or '_none given_'}")
     m1, m2 = st.columns(2)
     m1.markdown("**Matched**")
-    m1.markdown("\n".join(f"- {x}" for x in result.matched) or "- _none_")
+    m1.markdown("\n".join(f"- {x}" for x in matched) or "- _none_")
     m2.markdown("**Not found, please check**")
     m2.markdown("\n".join(f"- {x}" for x in result.missing) or "- _none_")
 
@@ -463,7 +506,7 @@ def page_screen():
 def page_candidates():
     run = st.session_state.get("run")
     st.title("Candidates")
-    if not run:
+    if not run or "doc_terms" not in run:
         st.info("Nothing has been screened in this session yet.")
         st.page_link(PAGE_SCREEN, label="Go to the screening form",
                      icon=":material/search:")
@@ -487,7 +530,7 @@ def page_candidates():
     else:
         limit = int(show.split()[1])
         shown = [row for row in rows if row[0] <= limit]
-    st.download_button("Download full ranking (CSV)", data=ranking_csv(rows),
+    st.download_button("Download full ranking (CSV)", data=ranking_csv(rows, run),
                        file_name="ranking.csv", mime="text/csv",
                        icon=":material/download:")
 
@@ -499,7 +542,10 @@ def page_candidates():
         for rank, name, r in shown:
             c1, c2, c3, c4 = st.columns([.4, 2.6, 2, .8])
             c1.markdown(f"**{rank}**")
-            sub = f"{len(r.matched)} matched · {len(r.missing)} to check"
+            matched, verify = split_matched(r, run)
+            sub = f"{len(matched)} matched · {len(r.missing)} to check"
+            if verify:
+                sub += f" · ⚠️ {len(verify)} to verify"
             if technical:
                 if r.evidence_refs and run["variant"] != "Keyword coverage (no LLM)":
                     none_ct = sum(1 for refs in r.evidence_refs.values() if not refs)

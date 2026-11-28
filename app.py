@@ -31,10 +31,9 @@ DATA_DIR = ROOT / "data"
 NO_LLM_CHOICES = ["Keyword coverage (no LLM)", "Retrieval-only (no LLM)"]
 MODEL_CHOICES = list(MODELS.keys()) + NO_LLM_CHOICES
 RESUME_TYPES = {"txt", "pdf", "docx"}
-# Retrieval-only is the default on purpose: the demo policy is to avoid loading the
-# 1.1 GB GGUF live, because thermal throttling makes the latency numbers on screen stop
-# matching the ones being quoted.
-DEFAULT_MODEL = MODEL_CHOICES.index("Retrieval-only (no LLM)")
+# Keyword coverage is the default: it loads no model, and it agreed better with the
+# sample labels than retrieval-only scoring (see keyword_coverage_eval.log).
+DEFAULT_MODEL = MODEL_CHOICES.index("Keyword coverage (no LLM)")
 
 THEME = """
 <style>
@@ -167,7 +166,7 @@ if "user" not in st.session_state:
 if st.session_state.user is None:
     _, mid, _ = st.columns([1, 1.15, 1])
     with mid:
-        st.markdown('<div class="hl-kicker">Local RAG screening - Q4_K_M - CPU</div>'
+        st.markdown('<div class="hl-kicker">Private resume screening</div>'
                     '<div class="hl-brand">RS</div>', unsafe_allow_html=True)
         st.title("Resume Screener")
         st.caption("Sign in to screen candidates.")
@@ -268,8 +267,9 @@ def candidate_detail(result, cfg):
                   help="Score implied by the model's own matched list. The study compares "
                        "this against the number the model guessed.")
     if result.resume_id in labels:
-        c3.metric("Rubric label", f"{labels[result.resume_id]}/100",
-                  help="Synthetic label from data/labels.csv. Never shown to the model.")
+        c3.metric("Reference score (samples only)", f"{labels[result.resume_id]}/100",
+                  help="Made-up score for a sample CV, from data/labels.csv. Never shown "
+                       "to the model.")
     st.markdown(f"**Rationale**  \n{result.rationale or '_no rationale emitted_'}")
     m1, m2 = st.columns(2)
     m1.markdown("**Matched**")
@@ -358,12 +358,9 @@ def page_screen():
         kind = c4.pills("Retriever", ["tfidf", "dense"], default="tfidf", key="kind",
                         format_func=lambda e: "TF-IDF (study headline)" if e == "tfidf"
                         else "Dense (MiniLM)") or "tfidf"
-        st.caption(f"Similarity floor for `{kind}` is {SIM_FLOOR[kind]}. The two floors are "
-                   "~10x apart and not interchangeable - applying one to the other embedder "
-                   "is a silent mis-tune. See the Study config page.")
 
     with st.container(border=True):
-        st.subheader("Requisition and candidates")
+        st.subheader("Job and applicants")
         jd = st.text_area("Job description (one requirement per line works best)",
                           value=default_jd(), height=170, key="jd")
         reqs = split_requirements(jd)
@@ -374,12 +371,12 @@ def page_screen():
         else:
             st.caption("No requirements parsed yet - write one per line.")
         source = st.radio("Candidate source",
-                          ["Sample set (the study corpus)", "Upload my own"], key="source")
+                          ["Try sample CVs", "Upload my own"], key="source")
         pairs = []
-        if source.startswith("Sample"):
+        if source.startswith("Try"):
             _, pairs = load_sample()
             st.caption(f"{len(pairs)} resumes from `data/resumes`: 3 hand-written CVs plus "
-                       "30 generated ones with rubric labels.")
+                       "30 generated ones with reference scores.")
         else:
             files = st.file_uploader("Resumes (.pdf, .docx, .txt - or a .zip of them)",
                                      type=["pdf", "docx", "txt", "zip"],
@@ -416,7 +413,7 @@ def page_screen():
                           ("top-k", run["top_k"]), ("chunks", run["n_chunks"])]))
         st.page_link(PAGE_CANDIDATES, label="Open the ranking",
                      icon=":material/groups:",
-                     help="Per-candidate score bars, the rubric label and the "
+                     help="Per-candidate score bars, the reference score and the "
                           "requirement-to-passage evidence map.")
 
 
@@ -442,16 +439,15 @@ def page_candidates():
             if r.evidence_refs:
                 sub += f" · {none_ct} reqs had no passage"
             if r.resume_id in run["labels"]:
-                sub += f" · rubric label {run['labels'][r.resume_id]}"
+                sub += f" · reference score {run['labels'][r.resume_id]}"
             c2.markdown(f"**{r.resume_id}**  \n{sub}")
             c3.progress(r.score / 100, text=f"{r.score}/100")
             c4.metric("Prompt", f"{r.prompt_words} w")
             c5.metric("Latency", f"{r.latency_s:.2f} s")
             if c6.button("Open", key=f"open_{i}_{r.resume_id}"):
                 candidate_detail(r, run)
-    st.info("Scores support, not replace, human review. Name and personal attributes are "
-            "instructed to be ignored, but the fairness audit could not separate identity "
-            "from its placebo (n_effective = 1) - that question is unresolved, not closed.")
+    st.info("Scores support, not replace, human review. This tool has not been shown to "
+            "be free of bias.")
 
 
 def page_study_config():

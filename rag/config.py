@@ -41,4 +41,10 @@ MAX_EVIDENCE_WORDS = 400      # ceiling: long resumes are still truncated
 SIM_FLOOR = {"tfidf": 0.024, "dense": 0.24}
 N_CTX = 4096
 MAX_NEW_TOKENS = 220
+# Per-requirement reasoning needs a larger budget than a bare score: six verdicts with a
+# quote and a clause each run to roughly 350-400 tokens, and a JSON object cut off
+# mid-string parses as no answer at all. MAX_NEW_TOKENS stays at 220 so the committed
+# arms (results.csv, the faithfulness audit) keep the configuration they were measured
+# under; the reasoning path asks for its own budget per call.
+REASON_MAX_NEW_TOKENS = 640
 N_THREADS = 4

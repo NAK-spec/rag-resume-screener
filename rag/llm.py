@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import psutil
 
 from .config import MAX_NEW_TOKENS, N_CTX, N_THREADS
+from .modelcheck import status as model_status
 
 
 @dataclass
@@ -16,6 +17,7 @@ class GenResult:
     latency_s: float
     new_tokens: int
     rss_mb: float
+    truncated: bool = False   # hit the token ceiling: the JSON may be cut mid-string
 
     @property
     def tok_per_s(self) -> float:
@@ -39,15 +41,21 @@ class QuantizedLLM:
         self.load_s = time.perf_counter() - t0
 
     def generate(self, system: str, user: str, meta=None) -> GenResult:
+        meta = meta or {}
+        budget = meta.get("max_tokens") or MAX_NEW_TOKENS
         t0 = time.perf_counter()
         out = self.llm.create_chat_completion(
             messages=[{"role": "system", "content": system},
                       {"role": "user", "content": user}],
-            max_tokens=MAX_NEW_TOKENS, temperature=0.0)
+            max_tokens=budget, temperature=0.0)
         dt = time.perf_counter() - t0
-        text = out["choices"][0]["message"]["content"]
+        choice = out["choices"][0]
+        text = choice["message"]["content"]
         ntok = out.get("usage", {}).get("completion_tokens", len(text.split()))
-        return GenResult(text, dt, ntok, _rss_mb())
+        # "length" means the ceiling was reached, so the JSON may be cut mid-value and
+        # parse_json will silently return less than the model tried to say.
+        return GenResult(text, dt, ntok, _rss_mb(),
+                         truncated=choice.get("finish_reason") == "length")
 
 
 # Similarity anchors used to turn a raw cosine score into a 0-1 fit score.
@@ -80,12 +88,63 @@ class RetrievalOnlyLLM:
         matched = [r for r, f in zip(reqs, fit) if f >= 0.5]
         missing = [r for r, f in zip(reqs, fit) if f < 0.5]
         score = round(100 * sum(fit) / max(1, len(fit)))
-        text = json.dumps({
+        out = {
             "score": int(max(0, min(100, score))),
             "matched": matched, "missing": missing,
             "rationale": "Score derived from semantic similarity between job "
-                         "requirements and the most relevant resume passages."})
+                         "requirements and the most relevant resume passages."}
+        if meta.get("reasoning"):
+            out["judgments"] = _similarity_judgments(meta, fit)
+        text = json.dumps(out)
         return GenResult(text, time.perf_counter() - t0, len(text.split()), _rss_mb())
+
+
+def _delivered(meta, req: str) -> list:
+    """The texts this requirement's reason may quote: the passages that reached the
+    prompt, or, in full-context mode, the whole resume."""
+    ev = meta.get("evidence")
+    return list(ev.get(req, [])) if ev else [meta.get("full_text", "")]
+
+
+# Split on terminal punctuation, not on every dot: "Ph.D." is one sentence fragment and a
+# 3-character "quote" is a coincidence, so the 12-character floor keeps the span reportable.
+SENTENCE_RE = re.compile(r"[^.!?;\n]{12,}")
+
+# Two of the requirement's own content words, not one: a passage that says "Python" once
+# in ninety words proves the candidate touched it, which is not the claim being quoted.
+MIN_QUOTE_HITS = 2
+
+
+def best_sentence(requirement: str, texts) -> str:
+    """The delivered sentence carrying the most of the requirement's own words.
+
+    The no-model arms get the same checked-quote column as the LLM, and the only quote
+    they can honestly show is the span their score was computed from. An empty return
+    means nothing that was delivered supports the verdict - a result, not a gap.
+    """
+    asks = set(keyword_terms(requirement))
+    best, hits = "", 0
+    for text in texts:
+        for raw in SENTENCE_RE.findall(text or ""):
+            s = raw.strip()
+            found = len(asks & document_terms(s))
+            if found > hits or (found == hits and found and len(s) < len(best)):
+                best, hits = s, found
+    return best if hits >= MIN_QUOTE_HITS else ""
+
+
+def _similarity_judgments(meta, fit) -> list:
+    """Per-requirement reasons for the retrieval-only arm, from its own numbers."""
+    sims = meta.get("req_scores", [])
+    out = []
+    for i, req in enumerate(meta.get("requirements", []), 1):
+        f = fit[i - 1] if i - 1 < len(fit) else 0.0
+        s = sims[i - 1] if i - 1 < len(sims) else 0.0
+        out.append({"req": i, "verdict": "met" if f >= 0.5 else "not met",
+                    "quote": best_sentence(req, _delivered(meta, req)) if f >= 0.5 else "",
+                    "why": f"closest passage cosine {s:.3f}, "
+                           f"{round(f * 100)}% of this requirement"})
+    return out
 
 
 # A requirement is a handful of asks; a CV is a document. Coverage asks how many of
@@ -309,29 +368,56 @@ class KeywordCoverageLLM:
         meta = meta or {}
         reqs = meta.get("requirements", [])
         doc_terms = document_terms(meta.get("full_text", ""))
-        coverages, matched, missing, absent_terms = [], [], [], []
-        for r in reqs:
+        coverages, matched, missing, absent_terms, rows = [], [], [], [], []
+        for i, r in enumerate(reqs, 1):
             cov, absent = keyword_coverage(r, doc_terms)
+            met = cov >= KEYWORD_MATCH_FRACTION
             coverages.append(cov)
-            (matched if cov >= KEYWORD_MATCH_FRACTION else missing).append(r)
+            (matched if met else missing).append(r)
             absent_terms.extend(absent)
+            groups = max(1, len(requirement_groups(r)))
+            rows.append({"req": i, "verdict": "met" if met else "not met",
+                         "quote": best_sentence(r, _delivered(meta, r)) if met else "",
+                         "why": f"{round(cov * groups)} of {groups} asks are words of the CV"
+                                + (", absent: " + ", ".join(dict.fromkeys(absent))
+                                   if absent else "")})
         score = round(100 * sum(coverages) / max(1, len(coverages)))
-        text = json.dumps({
+        out = {
             "score": int(max(0, min(100, score))),
             "matched": matched, "missing": missing,
             "rationale": (f"Keyword coverage: {len(matched)} of {max(1, len(reqs))} "
                           "requirements had at least "
                           f"{int(KEYWORD_MATCH_FRACTION * 100)}% of their asks present "
                           "in the CV. Absent words: "
-                          + (", ".join(dict.fromkeys(absent_terms)) or "none") + ".")})
+                          + (", ".join(dict.fromkeys(absent_terms)) or "none") + ".")}
+        if meta.get("reasoning"):
+            out["judgments"] = rows
+        text = json.dumps(out)
         return GenResult(text, time.perf_counter() - t0, len(text.split()), _rss_mb())
 
 
+class ModelUnavailable(RuntimeError):
+    """A model was asked for and cannot run.
+
+    Substituting the retrieval-only scorer is what this prevents: an evaluation row
+    carries the variant name it was asked for, so a quiet fallback writes no-model
+    scores under a quantization label. That is the failure mode this study exists to
+    catch, so the loader raises instead.
+    """
+
+
 def load_llm(path):
-    """Return a QuantizedLLM if the file + runtime exist, else the fallback."""
+    """Return a QuantizedLLM for `path`, or raise ModelUnavailable.
+
+    No path at all means the caller chose the no-model arm, which is a legitimate
+    condition of the study and returns RetrievalOnlyLLM.
+    """
+    if not path:
+        return RetrievalOnlyLLM()
+    state, detail = model_status(path)
+    if state != "ok":
+        raise ModelUnavailable(f"{state}: {detail}")
     try:
-        if path and os.path.exists(str(path)):
-            return QuantizedLLM(str(path))
-    except Exception as e:  # missing llama_cpp, bad file, etc.
-        print(f"[llm] could not load {path}: {e}")
-    return RetrievalOnlyLLM()
+        return QuantizedLLM(str(path))
+    except Exception as exc:              # missing llama_cpp, bad file, etc.
+        raise ModelUnavailable(f"load failed for {path}: {exc}") from exc

@@ -28,7 +28,8 @@ from scipy.stats import kendalltau, spearmanr
 from rag.config import CHUNK_OVERLAP, CHUNK_WORDS, MODELS, SIM_FLOOR, TOP_K
 from rag.index import ResumeIndex, embedder_for
 from rag.ingest import chunk_text, clean, extract_text
-from rag.llm import RetrievalOnlyLLM, load_llm
+from rag.llm import ModelUnavailable, RetrievalOnlyLLM, load_llm
+from rag.modelcheck import status as model_status
 from rag.screen import screen_resume
 
 TOLERANCE = 10  # points: a score this close to the human label counts as accurate
@@ -155,12 +156,24 @@ def main():
     print(f"resume length: min {min(words)} / mean {round(np.mean(words))} / "
           f"max {max(words)} words")
 
-    variants = dict(MODELS)
-    absent = [k for k, p in variants.items() if not Path(p).exists()]
-    if absent and not args.include_missing:
-        print(f"skipping (no GGUF in ./models): {', '.join(absent)}")
-    selected = {k: v for k, v in variants.items()
-                if args.include_missing or Path(v).exists()}
+    variants = {}
+    blocked = []
+    for k, p in MODELS.items():
+        state, detail = model_status(p)
+        if state == "ok":
+            variants[k] = p
+        else:
+            blocked.append((k, state, detail))
+    for k, state, detail in blocked:
+        print(f"skipping {k}: {detail}")
+    selected = dict(variants)
+    if args.include_missing:
+        # The old flag let these through and they were silently scored by the
+        # retrieval-only fallback, which put three identical rows in the CSV under three
+        # quantization names. They are still available, but labelled as what they are.
+        for k, state, detail in blocked:
+            selected[f"{k} [{state}: retrieval-only, not a model]"] = None
+        print("[warn] --include-missing: the rows above carry no model at all")
     if args.fallback:
         selected["Retrieval-only (no LLM)"] = None
     if args.variant:
@@ -176,9 +189,9 @@ def main():
     rows, per_resume = [], {}
     per_resume_rows = []
     for name, path in selected.items():
+        # A named variant without a file behind it is the --include-missing / --fallback
+        # case: score it with the no-model arm, but never let it keep the model's name.
         llm = RetrievalOnlyLLM() if path is None else load_llm(path)
-        if isinstance(llm, RetrievalOnlyLLM) and path is not None:
-            print(f"[warn] {name}: failed to load {path}, fell back to retrieval-only")
         for mode in ("rag", "full"):
             results = [screen_resume(rid, jd, index, llm, mode=mode,
                                      full_text=txt, top_k=args.top_k)
@@ -243,4 +256,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ModelUnavailable as exc:
+        # Stop before a partially-filled CSV can be read as a completed comparison.
+        raise SystemExit(f"model not usable: {exc}")

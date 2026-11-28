@@ -3,10 +3,11 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from .config import (MAX_EVIDENCE_WORDS, RAG_EVIDENCE_FRACTION, RAG_MIN_EVIDENCE_WORDS,
-                     SIM_FLOOR, TOP_K)
+from .config import (MAX_EVIDENCE_WORDS, MAX_NEW_TOKENS, REASON_MAX_NEW_TOKENS,
+                     RAG_EVIDENCE_FRACTION, RAG_MIN_EVIDENCE_WORDS, SIM_FLOOR, TOP_K)
 from .index import ResumeIndex
 from .ingest import BULLET_RE, split_requirements
+from .llm import document_terms, keyword_terms
 
 SYSTEM = (
     "You are an objective resume screening assistant. Judge ONLY from the "
@@ -22,6 +23,56 @@ SCHEMA = ('{"score": <integer 0-100 overall fit>, '
           '"missing": [<requirements with no support>], '
           '"rationale": "<2 short sentences citing the evidence>"}')
 
+# Asked for one requirement at a time, because a single "rationale" is where the audit
+# found the over-claiming: 24 of 30 RAG explanations praised evidence their own numbered
+# passages did not contain. Requiring a verbatim quote per requirement turns that prose
+# into something a program can check against the prompt.
+JUDGE_ASK = (
+    "Then, for EVERY numbered requirement, in order, give one judgment: its verdict and "
+    "the exact words from its cited passage that prove it. Copy the words, do not "
+    "paraphrase them, and if the passage does not prove the requirement say \"not met\" "
+    "with an empty quote."
+)
+
+JUDGE_SCHEMA = ('"judgments": [{"req": <requirement number>, '
+                '"verdict": "met" or "partial" or "not met", '
+                '"quote": "<exact words copied from that requirement passage, '
+                'or empty>", "why": "<at most 12 words>"}], ')
+
+
+@dataclass
+class Judgment:
+    """One requirement's stated reason, and whether the quote survives checking."""
+    requirement: str
+    verdict: str = ""        # the model's own word: met / partial / not met
+    quote: str = ""
+    why: str = ""
+    state: str = "absent"    # verified / not found / absent - see verify_quote
+    ref: str = ""            # passage label the quote was found in
+    hits: int = 0            # words of THIS requirement that appear in the quote
+    shared: int = 1          # how many requirements were answered with this same quote
+
+    @property
+    def status(self) -> str:
+        """The check's verdict on this row, in the words the table shows.
+
+        Verbatim and relevant are different properties, and the 4-bit model satisfies the
+        first while failing the second: asked to justify six requirements it copied one
+        sentence about ROC-AUC six times. A check that only proved the words were in the
+        prompt would have called all six of those reasons sound.
+        """
+        if self.verdict == "not met":
+            return "no evidence"
+        if self.state == "not found":
+            return "quote not in prompt"
+        if self.state == "absent":
+            return "no quote"
+        if self.shared > 1 and self.hits == 0:
+            return "reused, off point"
+        if self.hits == 0:
+            return "verbatim, off point"
+        return "quoted"
+
 
 @dataclass
 class Result:
@@ -33,10 +84,12 @@ class Result:
     rationale: str = ""
     evidence: dict = field(default_factory=dict)   # requirement -> [chunk texts]
     evidence_refs: dict = field(default_factory=dict)  # requirement -> [passage labels]
+    judgments: list = field(default_factory=list)  # [Judgment], reasoning mode only
     latency_s: float = 0.0
     tok_per_s: float = 0.0
     rss_mb: float = 0.0
     prompt_words: int = 0
+    truncated: bool = False    # the answer hit the token ceiling
     raw: str = ""
 
 
@@ -104,7 +157,21 @@ def jd_context(jd: str, reqs: list[str]) -> str:
     return " ".join(keep)[:200]
 
 
-def build_prompt(jd: str, requirements, hits_per_req, passages) -> str:
+def answer_schema(reasoning: bool = False) -> str:
+    """The JSON shape the prompt asks for.
+
+    Byte-identical to the committed prompt when reasoning is off: the judgments key is
+    spliced in ahead of rationale, so every artifact measured under the old schema stays
+    reproducible while the new arm is a separate, labelled condition.
+    """
+    if not reasoning:
+        return SCHEMA
+    head, tail = SCHEMA.split('"rationale"')
+    return head + JUDGE_SCHEMA + '"rationale"' + tail
+
+
+def build_prompt(jd: str, requirements, hits_per_req, passages,
+                 reasoning: bool = False) -> str:
     """passages: [(label, Chunk)] from select_evidence. Each requirement and each
     passage appears exactly once: the requirement is printed numbered, and the
     per-requirement evidence is a list of passage labels rather than the JD text
@@ -119,10 +186,91 @@ def build_prompt(jd: str, requirements, hits_per_req, passages) -> str:
         refs.append(f"[{i}] " + (", ".join(seen) if seen else "none"))
     context = jd_context(jd, requirements)
     head = f"ROLE: {context}\n\n" if context else ""
+    ask = "\n" + JUDGE_ASK if reasoning else ""
     return (f"{head}JOB REQUIREMENTS:\n{reqs}\n\n"
             f"RESUME EVIDENCE ({len(passages)} retrieved passages):\n{body}\n\n"
             "SUPPORTING PASSAGES PER REQUIREMENT:\n"
-            + "\n".join(refs) + f"\n\nReturn JSON in this format:\n{SCHEMA}")
+            + "\n".join(refs) + ask + "\n\nReturn JSON in this format:\n"
+            + answer_schema(reasoning))
+
+
+def _words(text: str) -> list:
+    """The comparison form of a quote: lowercase, punctuation-insensitive, one space."""
+    return [w for w in re.split(r"[^a-z0-9+#]+", (text or "").lower()) if w]
+
+
+# A "quote" of one or two words is a coincidence, not evidence: "python" appears in a
+# passage whether or not the model read it. Below this length the answer is reported as
+# no quote rather than a checked one.
+MIN_QUOTE_WORDS = 4
+
+
+def verify_quote(quote: str, texts) -> tuple:
+    """("verified", label) if the quote is copied from a delivered passage, else
+    ("not found" | "absent", "").
+
+    This is the machine check the study's faithfulness audit wants but could only do
+    after the run: the reason is worth as much as the words it quotes, and those words
+    are either in the prompt or they are not.
+
+    Case and punctuation are folded away because a 1.5B model re-types what it read; word
+    endings are not, because "queries" for a passage that says "query" is a paraphrase,
+    and a paraphrase is exactly what this column exists to refuse.
+    """
+    needle = " ".join(_words(quote))
+    if len(needle.split()) < MIN_QUOTE_WORDS:
+        return "absent", ""
+    for label, text in texts:
+        if needle in " ".join(_words(text)):
+            return "verified", label
+    return "not found", ""
+
+
+def parse_judgments(items, reqs, texts) -> list:
+    """Align the model's judgments with the numbered requirements and check each quote.
+
+    The model echoes the numbering, so `req` may be an int, a digit string, or the
+    requirement text itself. Anything that cannot be placed is dropped; the first
+    judgment for a requirement wins, because a second one is the model changing its
+    mind mid-answer.
+    """
+    slots = {i: None for i in range(1, len(reqs) + 1)}
+    low = {r.lower(): i for i, r in enumerate(reqs, 1)}
+    for pos, it in enumerate(items if isinstance(items, list) else [], 1):
+        if not isinstance(it, dict):
+            continue
+        ref = it.get("req", it.get("requirement", it.get("id")))
+        idx = None
+        if ref is None:
+            # No number at all: the ask is "for every requirement, in order", so read it
+            # positionally rather than losing a reason that is there.
+            idx = pos if pos in slots else None
+        else:
+            s = str(ref).strip().strip("[]").strip().rstrip(".")
+            # A number that is out of range, or text that is not one of the requirements,
+            # is a model that stopped listening - dropping it is honest, guessing at it is
+            # not, so there is no positional fallback here.
+            idx = (int(s) if s.isdigit() and int(s) in slots
+                   else low.get(s.lower()) or low.get(s.lower()[:40]))
+        if idx is None or slots[idx] is not None:
+            continue
+        quote = it.get("quote", "")
+        quote = quote if isinstance(quote, str) else ""
+        state, label = verify_quote(quote, texts)
+        slots[idx] = Judgment(requirement=reqs[idx - 1],
+                              verdict=str(it.get("verdict", "")).strip().lower(),
+                              quote=quote.strip(), why=str(it.get("why", "")).strip(),
+                              state=state, ref=label,
+                              hits=len(set(keyword_terms(reqs[idx - 1]))
+                                       & document_terms(quote)))
+    out = [j for j in slots.values() if j is not None]
+    used = {}
+    for j in out:
+        if j.quote:
+            used[" ".join(_words(j.quote))] = used.get(" ".join(_words(j.quote)), 0) + 1
+    for j in out:
+        j.shared = used.get(" ".join(_words(j.quote)), 1)
+    return out
 
 
 def normalize_requirements(items, reqs):
@@ -142,9 +290,11 @@ def normalize_requirements(items, reqs):
 
 
 def screen_resume(resume_id: str, jd: str, index: ResumeIndex, llm,
-                  mode: str = "rag", full_text: str = "", top_k: int = TOP_K) -> Result:
+                  mode: str = "rag", full_text: str = "", top_k: int = TOP_K,
+                  reasoning: bool = False) -> Result:
     """mode='rag'  -> retrieve top-k chunks per requirement (efficient)
-       mode='full' -> stuff the whole resume into the prompt (baseline)."""
+       mode='full' -> stuff the whole resume into the prompt (baseline).
+       reasoning=True -> also ask for one checked verdict per requirement."""
     reqs = split_requirements(jd) or [jd]
     floor = SIM_FLOOR.get(index.embedder.kind, 0.0)
     hits_per_req = [index.search(r, resume_id, k=top_k, min_score=floor) for r in reqs]
@@ -152,11 +302,14 @@ def screen_resume(resume_id: str, jd: str, index: ResumeIndex, llm,
 
     if mode == "rag":
         passages = select_evidence(hits_per_req, evidence_budget(len(full_text.split())))
-        prompt = build_prompt(jd, reqs, hits_per_req, passages)
+        prompt = build_prompt(jd, reqs, hits_per_req, passages, reasoning=reasoning)
+        texts = [(label, c.text) for label, c in passages]
     else:
         passages = []
-        prompt = (f"JOB DESCRIPTION:\n{jd}\n\nFULL RESUME:\n{full_text}\n\n"
-                  f"Return JSON in this format:\n{SCHEMA}")
+        ask = "\n" + JUDGE_ASK if reasoning else ""
+        prompt = (f"JOB DESCRIPTION:\n{jd}\n\nFULL RESUME:\n{full_text}\n\n{ask}"
+                  f"Return JSON in this format:\n{answer_schema(reasoning)}")
+        texts = [("FULL", full_text)]
 
     kept = {_key(c): label for label, c in passages}
     evidence, evidence_refs = {}, {}
@@ -165,9 +318,15 @@ def screen_resume(resume_id: str, jd: str, index: ResumeIndex, llm,
         evidence_refs[r] = list(dict.fromkeys(refs))
         evidence[r] = [c.text for _, c in hits if _key(c) in kept]
 
-    g = llm.generate(SYSTEM, prompt,
-                     meta={"requirements": reqs, "req_scores": req_scores,
-                           "embedder": index.embedder.kind, "full_text": full_text})
+    # max_tokens rides in meta rather than the call signature so every scorer in the
+    # repo - real, fallback, and test fake - keeps the interface it already has.
+    gen_meta = {"requirements": reqs, "req_scores": req_scores,
+                "embedder": index.embedder.kind, "full_text": full_text,
+                "evidence": evidence, "evidence_refs": evidence_refs}
+    if reasoning:
+        gen_meta["reasoning"] = True
+        gen_meta["max_tokens"] = REASON_MAX_NEW_TOKENS
+    g = llm.generate(SYSTEM, prompt, meta=gen_meta)
     d = parse_json(g.text)
     score = int(max(0, min(100, d.get("score", 0))))
     matched = normalize_requirements(d.get("matched", []), reqs)
@@ -182,5 +341,7 @@ def screen_resume(resume_id: str, jd: str, index: ResumeIndex, llm,
                   matched=matched, missing=missing,
                   rationale=d.get("rationale", ""), evidence=evidence,
                   evidence_refs=evidence_refs,
+                  judgments=parse_judgments(d.get("judgments", []), reqs, texts)
+                            if reasoning else [],
                   latency_s=g.latency_s, tok_per_s=g.tok_per_s, rss_mb=g.rss_mb,
-                  prompt_words=len(prompt.split()), raw=g.text)
+                  prompt_words=len(prompt.split()), truncated=g.truncated, raw=g.text)

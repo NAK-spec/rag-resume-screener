@@ -159,6 +159,36 @@ def n_evidenced(result) -> int:
     return sum(1 for refs in result.evidence_refs.values() if refs)
 
 
+def ranked_rows(results, hide_names):
+    """[(rank, shown name, result)] for results sorted best first. Equal scores share a
+    rank (1, 1, 3), and hidden names become Candidate 001, 002 and so on."""
+    rows, rank, previous = [], 0, None
+    for position, r in enumerate(results, 1):
+        if r.score != previous:
+            rank, previous = position, r.score
+        name = f"Candidate {position:03d}" if hide_names else r.resume_id
+        rows.append((rank, name, r))
+    return rows
+
+
+def spreadsheet_safe(text):
+    """A cell starting with = + - or @ would run as a formula when the CSV is opened."""
+    return f"'{text}" if text.startswith(("=", "+", "-", "@")) else text
+
+
+def ranking_csv(rows):
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["Rank", "Candidate", "Match score", "Matched",
+                     "Not found, please check"])
+    for rank, name, r in rows:
+        writer.writerow([rank, spreadsheet_safe(name), r.score,
+                         spreadsheet_safe("; ".join(r.matched)),
+                         spreadsheet_safe("; ".join(r.missing))])
+    # utf-8-sig so Excel reads accented names correctly
+    return out.getvalue().encode("utf-8-sig")
+
+
 auth.init_db()
 if "user" not in st.session_state:
     st.session_state.user = None
@@ -241,7 +271,7 @@ def run_screening(pairs, jd, mode, top_k, variant, kind):
     for i, (rid, txt) in enumerate(pairs):
         results.append(screen_resume(rid, jd, index, llm, mode=mode,
                                      full_text=txt, top_k=top_k))
-        bar.progress((i + 1) / len(pairs), text=f"Screening {i + 1} of {len(pairs)}: {rid}")
+        bar.progress((i + 1) / len(pairs), text=f"Screening {i + 1} of {len(pairs)}")
     bar.empty()
     results.sort(key=lambda r: -r.score)
     st.session_state["run"] = {
@@ -253,30 +283,41 @@ def run_screening(pairs, jd, mode, top_k, variant, kind):
 
 
 @st.dialog("Candidate", width="large")
-def candidate_detail(result, cfg):
+def candidate_detail(result, cfg, name, hide_names, technical):
     reqs, labels, mode = cfg["reqs"], cfg["labels"], cfg["mode"]
-    st.markdown(f"### {result.resume_id}")
-    st.caption(chips([("mode", mode), ("retriever", cfg["kind"]),
-                      ("floor", cfg["floor"]), ("top-k", cfg["top_k"]),
-                      ("prompt", f"{result.prompt_words} w")]))
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Model score", f"{result.score}/100",
-              help="The single 0-100 value the model returned.")
-    if result.score_coverage >= 0:
-        c2.metric("Matched-list coverage", f"{result.score_coverage}/100",
-                  help="Score implied by the model's own matched list. The study compares "
-                       "this against the number the model guessed.")
-    if result.resume_id in labels:
-        c3.metric("Reference score (samples only)", f"{labels[result.resume_id]}/100",
-                  help="Made-up score for a sample CV, from data/labels.csv. Never shown "
-                       "to the model.")
-    st.markdown(f"**Rationale**  \n{result.rationale or '_no rationale emitted_'}")
+    keyword = cfg["variant"] == "Keyword coverage (no LLM)"
+    st.markdown(f"### {name}")
+    st.metric("Match score", f"{result.score}/100",
+              help="How well this CV matched the job requirements. Please check the CV "
+                   "before making a decision.")
+
+    if keyword:
+        absent = result.rationale.partition("Absent words:")[2].strip().rstrip(".")
+        if absent and absent != "none":
+            st.markdown(f"**Words not found in the CV:** {absent}")
+        st.caption("This check looks for words. A candidate may describe a skill in "
+                   "different words, so please check the CV.")
+    elif hide_names:
+        st.caption("The written explanation is hidden while names are hidden, because "
+                   "it may mention the candidate.")
+    else:
+        st.markdown(f"**Explanation**  \n{result.rationale or '_none given_'}")
     m1, m2 = st.columns(2)
     m1.markdown("**Matched**")
     m1.markdown("\n".join(f"- {x}" for x in result.matched) or "- _none_")
-    m2.markdown("**Missing**")
+    m2.markdown("**Not found, please check**")
     m2.markdown("\n".join(f"- {x}" for x in result.missing) or "- _none_")
+
+    if not technical:
+        return
     st.divider()
+    st.caption(chips([("mode", mode), ("retriever", cfg["kind"]),
+                      ("floor", cfg["floor"]), ("top-k", cfg["top_k"]),
+                      ("prompt", f"{result.prompt_words} w")]))
+    if result.resume_id in labels:
+        st.metric("Reference score (samples only)", f"{labels[result.resume_id]}/100",
+                  help="Made-up score for a sample CV, from data/labels.csv. Never shown "
+                       "to the model.")
 
     if cfg["variant"] == "Keyword coverage (no LLM)":
         st.caption(f"This score came from whole-document keyword coverage: a requirement "
@@ -286,6 +327,9 @@ def candidate_detail(result, cfg):
                    "one). It does not read the passages below, and it does not change "
                    "with the retriever choice.")
 
+    if hide_names:
+        st.caption("CV passages are hidden while names are hidden.")
+        return
     if mode == "full":
         st.caption("Full-context baseline: the whole resume was pasted into the prompt, so "
                    "there is no requirement-to-passage map to show. With the 4-bit model "
@@ -335,11 +379,9 @@ def candidate_detail(result, cfg):
 
 def page_screen():
     st.title("Screen")
-    st.caption("Retrieve only the resume passages that answer each requirement, then score "
-               "and explain the match on a CPU-only laptop.")
+    st.caption("Compare CVs with the job requirements. A person makes the final decision.")
 
-    with st.container(border=True):
-        st.subheader("Run configuration")
+    with st.expander("Advanced settings"):
         c1, c2, c3, c4 = st.columns([1.15, 1.6, .75, 1.3])
         variant = c1.selectbox("Model / quantization", MODEL_CHOICES, index=DEFAULT_MODEL,
                                key="variant",
@@ -366,17 +408,16 @@ def page_screen():
         reqs = split_requirements(jd)
         if reqs:
             st.markdown(req_chips(reqs))
-            st.caption(f"{len(reqs)} requirements parsed. A bare job title does not count "
-                       "as one.")
+            st.caption(f"{len(reqs)} requirements found. A job title on its own does not "
+                       "count as one.")
         else:
-            st.caption("No requirements parsed yet - write one per line.")
+            st.caption("No requirements found yet. Write one per line.")
         source = st.radio("Candidate source",
                           ["Try sample CVs", "Upload my own"], key="source")
         pairs = []
         if source.startswith("Try"):
             _, pairs = load_sample()
-            st.caption(f"{len(pairs)} resumes from `data/resumes`: 3 hand-written CVs plus "
-                       "30 generated ones with reference scores.")
+            st.caption(f"{len(pairs)} sample CVs.")
         else:
             files = st.file_uploader("Resumes (.pdf, .docx, .txt - or a .zip of them)",
                                      type=["pdf", "docx", "txt", "zip"],
@@ -398,23 +439,25 @@ def page_screen():
             return
         res, reqs = run["results"], run["reqs"]
         scores = [r.score for r in res]
-        m1, m2, m3, m4 = st.columns(4)
+        m1, m2 = st.columns(2)
         m1.metric("Candidates", len(res))
-        m2.metric("Mean score", f"{statistics.mean(scores):.1f}/100")
-        m3.metric("Requirements with evidence",
-                  f"{statistics.mean([n_evidenced(r) for r in res]):.1f} / {len(reqs)}",
-                  help="Average number of requirements that reached the prompt with at "
-                       "least one passage. The retrieval floor exists to keep this honest.")
-        m4.metric("Mean latency", f"{statistics.mean([r.latency_s for r in res]):.1f} s",
-                  help="From this 4-thread CPU laptop, end-to-end with prefill, so lower "
-                       "than decode-only numbers llama.cpp reports.")
-        st.caption(chips([("model", run["variant"]), ("mode", run["mode"]),
-                          ("retriever", run["kind"]), ("floor", run["floor"]),
-                          ("top-k", run["top_k"]), ("chunks", run["n_chunks"])]))
+        m2.metric("Average score", f"{statistics.mean(scores):.1f}/100")
+        if st.session_state.get("technical"):
+            m3, m4 = st.columns(2)
+            m3.metric("Requirements with evidence",
+                      f"{statistics.mean([n_evidenced(r) for r in res]):.1f} / {len(reqs)}",
+                      help="Average number of requirements that reached the prompt with "
+                           "at least one passage. The retrieval floor exists to keep this "
+                           "honest.")
+            m4.metric("Mean latency",
+                      f"{statistics.mean([r.latency_s for r in res]):.1f} s",
+                      help="From this 4-thread CPU laptop, end-to-end with prefill, so "
+                           "lower than decode-only numbers llama.cpp reports.")
+            st.caption(chips([("model", run["variant"]), ("mode", run["mode"]),
+                              ("retriever", run["kind"]), ("floor", run["floor"]),
+                              ("top-k", run["top_k"]), ("chunks", run["n_chunks"])]))
         st.page_link(PAGE_CANDIDATES, label="Open the ranking",
-                     icon=":material/groups:",
-                     help="Per-candidate score bars, the reference score and the "
-                          "requirement-to-passage evidence map.")
+                     icon=":material/groups:")
 
 
 def page_candidates():
@@ -426,26 +469,48 @@ def page_candidates():
                      icon=":material/search:")
         return
     res = run["results"]
-    st.caption(chips([("mode", run["mode"]), ("retriever", run["kind"]),
-                      ("top-k", run["top_k"]), ("model", run["variant"]),
-                      ("n", len(res))]))
+    technical = st.session_state.get("technical", False)
+    if technical:
+        st.caption(chips([("mode", run["mode"]), ("retriever", run["kind"]),
+                          ("top-k", run["top_k"]), ("model", run["variant"]),
+                          ("n", len(res))]))
+
+    f1, f2 = st.columns([2, 1])
+    query = f1.text_input("Search candidates", key="search").strip().lower()
+    show = f2.selectbox("Show", ["Top 10", "Top 20", "All"], key="show")
+    hide_names = st.toggle("Hide names", key="hide_names")
+    rows = ranked_rows(res, hide_names)
+    if query:
+        shown = [row for row in rows if query in row[1].lower()]
+    elif show == "All":
+        shown = rows
+    else:
+        limit = int(show.split()[1])
+        shown = [row for row in rows if row[0] <= limit]
+    st.download_button("Download full ranking (CSV)", data=ranking_csv(rows),
+                       file_name="ranking.csv", mime="text/csv",
+                       icon=":material/download:")
+
     with st.container(border=True):
         st.subheader("Ranking")
-        for i, r in enumerate(res, 1):
-            c1, c2, c3, c4, c5, c6 = st.columns([.3, 2.3, 1.5, 1.1, 1.1, .6])
-            c1.markdown(f"**{i}**")
-            none_ct = sum(1 for refs in r.evidence_refs.values() if not refs)
-            sub = f"{len(r.matched)} matched · {len(r.missing)} missing"
-            if r.evidence_refs:
-                sub += f" · {none_ct} reqs had no passage"
-            if r.resume_id in run["labels"]:
-                sub += f" · reference score {run['labels'][r.resume_id]}"
-            c2.markdown(f"**{r.resume_id}**  \n{sub}")
+        st.caption(f"Showing {len(shown)} of {len(rows)} candidates. "
+                   + ("Search looks through all candidates. " if query else "")
+                   + "Equal scores share the same rank.")
+        for rank, name, r in shown:
+            c1, c2, c3, c4 = st.columns([.4, 2.6, 2, .8])
+            c1.markdown(f"**{rank}**")
+            sub = f"{len(r.matched)} matched · {len(r.missing)} to check"
+            if technical:
+                if r.evidence_refs and run["variant"] != "Keyword coverage (no LLM)":
+                    none_ct = sum(1 for refs in r.evidence_refs.values() if not refs)
+                    sub += f" · {none_ct} reqs had no passage"
+                sub += f" · prompt {r.prompt_words} w · {r.latency_s:.2f} s"
+                if r.resume_id in run["labels"]:
+                    sub += f" · reference score {run['labels'][r.resume_id]}"
+            c2.markdown(f"**{name}**  \n{sub}")
             c3.progress(r.score / 100, text=f"{r.score}/100")
-            c4.metric("Prompt", f"{r.prompt_words} w")
-            c5.metric("Latency", f"{r.latency_s:.2f} s")
-            if c6.button("Open", key=f"open_{i}_{r.resume_id}"):
-                candidate_detail(r, run)
+            if c4.button("Open", key=f"open_{r.resume_id}"):
+                candidate_detail(r, run, name, hide_names, technical)
     st.info("Scores support, not replace, human review. This tool has not been shown to "
             "be free of bias.")
 
@@ -534,6 +599,8 @@ with st.sidebar:
     if st.button("Log out"):
         st.session_state.user = None
         st.rerun()
+    st.toggle("Show technical details", key="technical",
+              help="Extra measurements and the Study config page, for the research study.")
 
 PAGE_SCREEN = st.Page(page_screen, title="Screen", icon=":material/search:",
                       default=True)
@@ -541,5 +608,8 @@ PAGE_CANDIDATES = st.Page(page_candidates, title="Candidates", icon=":material/g
 PAGE_STUDY_CONFIG = st.Page(page_study_config, title="Study config",
                             icon=":material/settings:")
 
-nav = st.navigation([PAGE_SCREEN, PAGE_CANDIDATES, PAGE_STUDY_CONFIG])
+pages = [PAGE_SCREEN, PAGE_CANDIDATES]
+if st.session_state.get("technical"):
+    pages.append(PAGE_STUDY_CONFIG)
+nav = st.navigation(pages)
 nav.run()
